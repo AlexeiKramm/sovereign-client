@@ -189,3 +189,48 @@ func TestFadeRapidInterruptionSettlesCleanly(t *testing.T) {
 		t.Fatalf("expected interrupted fade-out to settle cleanly at alpha 0, got %d", alpha)
 	}
 }
+
+// TestCrossfadeEndsOnLatestRepaint pins the stale-grey-tail fix: a streaming repaint that lands while
+// a state crossfade is running (the phone's blank PROVISIONAL_TEXT right after the STATE_CHANGED that
+// started the fade) must be what the fade settles on, not the target captured when the fade began.
+func TestCrossfadeEndsOnLatestRepaint(t *testing.T) {
+	solid := func(v uint8) *image.RGBA {
+		img := image.NewRGBA(image.Rect(0, 0, 4, 2))
+		for i := range img.Pix {
+			img.Pix[i] = v
+		}
+		return img
+	}
+	from, withTail, cleared := solid(0), solid(100), solid(200)
+
+	a := &app{logf: func(string, ...any) {}}
+	a.pill = pillView{shown: true}
+	a.pillAlpha = 255
+	a.xfadeGen = 7
+	a.cachePillFrame(withTail, 10, 20) // the crossfade's original target, grey tail still drawn
+
+	if img, _, _, _, done, ok := a.crossfadeFrame(7, from, 0.5); !ok || done || img.Pix[0] != 50 {
+		t.Fatalf("mid-fade: want a half blend toward the target, got ok=%v done=%v pix=%d", ok, done, img.Pix[0])
+	}
+
+	a.cachePillFrame(cleared, 11, 21) // repaintPill: the tail was cleared mid-fade
+
+	img, x, y, _, done, ok := a.crossfadeFrame(7, from, 0.5)
+	if !ok || done || img.Pix[0] != 100 {
+		t.Fatalf("mid-fade after repaint: want a blend toward the cleared frame (100), got ok=%v pix=%d", ok, img.Pix[0])
+	}
+	img, x, y, _, done, ok = a.crossfadeFrame(7, from, 1.0)
+	if !ok || !done || !bytes.Equal(img.Pix, cleared.Pix) || x != 11 || y != 21 {
+		t.Fatalf("final tick must present the latest repaint at its position, got ok=%v done=%v pix=%d at (%d,%d)", ok, done, img.Pix[0], x, y)
+	}
+
+	// A resize mid-fade (the tail removal dropped a line) cannot be blended: present the latest as is.
+	a.cachePillFrame(image.NewRGBA(image.Rect(0, 0, 4, 1)), 11, 21)
+	if img, _, _, _, done, ok := a.crossfadeFrame(7, from, 0.3); !ok || !done || img.Bounds().Dy() != 1 {
+		t.Fatalf("size change mid-fade must end the fade on the new frame, got ok=%v done=%v", ok, done)
+	}
+
+	if _, _, _, _, _, ok := a.crossfadeFrame(6, from, 0.5); ok {
+		t.Fatal("a stale crossfade episode must not present anything")
+	}
+}

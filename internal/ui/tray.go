@@ -81,8 +81,10 @@ type app struct {
 	procGen       int         // bumps per processing episode so a stale dot-timer chain cannot revive
 	pillAlpha     int         // current window opacity 0..255 (the fade; layered windows take a whole-frame alpha)
 	fadeGen       int         // bumps per fade episode so a stale fade tick cannot revive
-	lastPillFrame *image.RGBA // last content frame, the "from" of the state crossfade
-	xfadeGen      int         // bumps per crossfade episode so a stale dissolve step cannot revive
+	lastPillFrame *image.RGBA // last content frame: the "from" of a new crossfade, the "to" of a running one
+	lastPillX     int         // window position of lastPillFrame
+	lastPillY     int
+	xfadeGen      int // bumps per crossfade episode so a stale dissolve step cannot revive
 
 	// History store for local dictation transcripts.
 	history *HistoryStore

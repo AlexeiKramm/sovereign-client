@@ -411,13 +411,18 @@ func (a *app) repaintPill() {
 	if !ok {
 		return
 	}
-	a.cachePillFrame(frame.Img)
+	a.cachePillFrame(frame.Img, x, y)
 	ov.PresentAlpha(frame.Img, x, y, uint8(alpha))
 }
 
 // crossfadePill renders the current view and, when it differs from the last presented frame, dissolves
 // from the old to the new over crossfadeDuration on a sequential ~16 ms ticker. It is the discrete-state-change
 // path (listening / warming / finishing / inserted / error), never the streaming-text or dot-tick path.
+//
+// The dissolve's target is re-read from the frame cache on every tick, not fixed at the start: a
+// streaming repaint (repaintPill) that lands mid-crossfade — typically the phone's blank
+// PROVISIONAL_TEXT right after the STATE_CHANGED that started the fade — would otherwise be painted
+// over by the stale target, leaving the cleared grey tail on screen until the next commit.
 func (a *app) crossfadePill() {
 	a.pillMu.Lock()
 	view := a.pill
@@ -434,7 +439,7 @@ func (a *app) crossfadePill() {
 	if !ok {
 		return
 	}
-	a.cachePillFrame(frame.Img)
+	a.cachePillFrame(frame.Img, x, y)
 	if from == nil || from.Bounds() != frame.Img.Bounds() || bytes.Equal(from.Pix, frame.Img.Pix) {
 		ov.PresentAlpha(frame.Img, x, y, uint8(alpha))
 		return
@@ -445,36 +450,39 @@ func (a *app) crossfadePill() {
 		defer ticker.Stop()
 		startTime := time.Now()
 		for range ticker.C {
-			elapsed := time.Since(startTime)
-			frac := float64(elapsed) / float64(crossfadeDuration)
-			if frac >= 1.0 {
-				a.pillMu.Lock()
-				if a.xfadeGen != gen || !a.pill.shown {
-					a.pillMu.Unlock()
-					return
-				}
-				al := a.pillAlpha
-				a.pillMu.Unlock()
-				if al == 0 {
-					return
-				}
-				ov.PresentAlpha(frame.Img, x, y, uint8(al))
+			frac := float64(time.Since(startTime)) / float64(crossfadeDuration)
+			img, fx, fy, al, done, ok := a.crossfadeFrame(gen, from, frac)
+			if !ok {
 				return
 			}
-			blended := blendImages(from, frame.Img, frac)
-			a.pillMu.Lock()
-			if a.xfadeGen != gen || !a.pill.shown {
-				a.pillMu.Unlock()
+			ov.PresentAlpha(img, fx, fy, uint8(al))
+			if done {
 				return
 			}
-			al := a.pillAlpha
-			a.pillMu.Unlock()
-			if al == 0 {
-				return
-			}
-			ov.PresentAlpha(blended, x, y, uint8(al))
 		}
 	}()
+}
+
+// crossfadeFrame picks what one crossfade tick presents: from dissolved toward the latest cached
+// frame at frac, or that latest frame outright once frac reaches 1 or its size no longer matches
+// from (a streaming update changed the line count, so there is nothing to blend against). ok is false
+// when the episode is stale, the pill is hidden or the window is fully transparent; done ends the
+// episode.
+func (a *app) crossfadeFrame(gen int, from *image.RGBA, frac float64) (img *image.RGBA, x, y, alpha int, done, ok bool) {
+	a.pillMu.Lock()
+	if a.xfadeGen != gen || !a.pill.shown || a.pillAlpha == 0 {
+		a.pillMu.Unlock()
+		return nil, 0, 0, 0, false, false
+	}
+	to, x, y, alpha := a.lastPillFrame, a.lastPillX, a.lastPillY, a.pillAlpha
+	a.pillMu.Unlock()
+	if to == nil {
+		return nil, 0, 0, 0, false, false
+	}
+	if frac >= 1.0 || to.Bounds() != from.Bounds() {
+		return to, x, y, alpha, true, true
+	}
+	return blendImages(from, to, frac), x, y, alpha, false, true
 }
 
 // renderPillFrame renders the view and returns the frame plus the window position (the card's top-left
@@ -509,9 +517,10 @@ func (a *app) renderPillFrame(view pillView) (render.Frame, int, int, bool) {
 }
 
 // cachePillFrame remembers the last content frame so the next state change can dissolve from it.
-func (a *app) cachePillFrame(img *image.RGBA) {
+func (a *app) cachePillFrame(img *image.RGBA, x, y int) {
 	a.pillMu.Lock()
 	a.lastPillFrame = img
+	a.lastPillX, a.lastPillY = x, y
 	a.pillMu.Unlock()
 }
 
